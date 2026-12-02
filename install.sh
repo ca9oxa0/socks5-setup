@@ -997,6 +997,51 @@ upgrade_menu() {
     done
 }
 
+# 终端显示宽度：ASCII 占 1 列，中日韩等宽字符占 2 列。
+# 结果写入全局 DW；用 printf -v 避免逐字符 fork 子 shell。
+display_width() {
+    local s="$1" i b
+    DW=0
+    for ((i=0; i<${#s}; i++)); do
+        printf -v b '%d' "'${s:i:1}" 2>/dev/null || b=0
+        if (( b >= 192 )); then
+            DW=$(( DW + 2 ))
+        elif (( b < 128 )); then
+            DW=$(( DW + 1 ))
+        fi
+    done
+}
+
+# 三列网格：序号右对齐、标签左对齐，列宽按最长标签统一，避免中文宽度导致的错行。
+print_menu_grid() {
+    local -a nums=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 0)
+    local -a labels=(状态 连接信息 用户列表 启动 停止 重启 添加 删除 出口配置
+                     查看日志 修改端口 升级 "UDP 协议" 卸载 退出)
+    local i maxw=0 text width pad cellw spaces row=""
+    for ((i=0; i<${#labels[@]}; i++)); do
+        display_width "${labels[i]}"
+        if (( DW > maxw )); then maxw=$DW; fi
+    done
+    cellw=$(( 4 + maxw ))          # " NN) " + 标签
+    for ((i=0; i<${#nums[@]}; i++)); do
+        printf -v text '%3s) %s' "${nums[i]}" "${labels[i]}"
+        row+="$text"
+        if (( (i + 1) % 3 == 0 )); then
+            printf '%s\n' "$row"
+            row=""
+        else
+            display_width "$text"
+            width=$DW
+            pad=$(( cellw - width + 3 ))   # 3 空格列间距
+            if (( pad < 1 )); then pad=1; fi
+            printf -v spaces '%*s' "$pad" ''
+            row+="$spaces"
+        fi
+    done
+    if [[ -n "$row" ]]; then printf '%s\n' "$row"; fi
+    return 0
+}
+
 show_menu() {
     local choice active port
     [[ -t 0 && -t 1 ]] || err "管理菜单需要交互式终端，请使用 socks5 help 查看命令"
@@ -1005,12 +1050,10 @@ show_menu() {
         port=$(get_port 2>/dev/null) || true
         local udp_text="TCP-only"
         [[ "$(feature_get UDP)" == "1" ]] && udp_text="TCP+UDP"
-        printf '\nSOCKS5 管理菜单  |  服务: %s  |  端口: %s  |  协议: %s\n' "${active:-未知}" "${port:-未知}" "$udp_text"
-        printf '%s\n' '  1) 状态   2) 连接信息   3) 用户列表' \
-            '  4) 启动   5) 停止       6) 重启' \
-            '  7) 添加   8) 删除       9) 出口配置' \
-            ' 10) 查看日志  11) 修改端口  12) 升级' \
-            ' 13) UDP协议   14) 卸载    0) 退出'
+        printf '\nSOCKS5 管理菜单  |  服务: %s  |  端口: %s  |  协议: %s\n\n' \
+            "${active:-未知}" "${port:-未知}" "$udp_text"
+        print_menu_grid
+        printf '\n'
         IFS= read -rp "请选择 [0-14]: " choice || return 0
         case "$choice" in
             0) return 0 ;;
