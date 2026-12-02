@@ -757,14 +757,14 @@ route_apply() (
 # UDP 协议开关。切换时：写 FEATURES_FILE → 重写 config.yaml（generate_config 自动加/删 handler.udp）→ 重启服务。
 # SOCKS5 UDP relay 使用动态中继端口（server 端不额外监听 UDP 端口），防火墙无需改动。
 udp_menu() {
-    local current new_choice new_udp port work udp_old_text udp_new_text
+    local current new_choice new_udp port work action_label
     current=$(feature_get UDP)
-    udp_old_text=$(( current == 1 ? 1 : 0 ))
     [[ "$current" == "1" ]] && udp_old_text="已启用 (TCP+UDP)" || udp_old_text="未启用 (TCP-only)"
 
     echo ""
     info "当前 UDP 协议支持: ${udp_old_text}"
-    read -rp "要"$(( current == 1 ? '关闭' : '启用' ))" UDP 协议支持吗? (y/N): " new_choice
+    if [[ "$current" == "1" ]]; then action_label="关闭"; else action_label="启用"; fi
+    read -rp "要${action_label} UDP 协议支持吗? (y/N): " new_choice
     [[ "${new_choice,,}" == "y" ]] || { info "未更改"; return 0; }
 
     new_udp=$(( current == 1 ? 0 : 1 ))
