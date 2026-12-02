@@ -924,7 +924,7 @@ port_apply() (
     step 1 4 "生成并校验新配置"
     work=$(mktemp -d "$CONFIG_DIR/.port.XXXXXX") || err "无法创建临时目录"
     trap 'rm -rf -- "$work"' EXIT
-    bash "${BASH_SOURCE[0]}" _generate "$new" "$USERS_FILE" > "$work/config" || err "生成配置失败"
+    bash "${BASH_SOURCE[0]}" _generate "$new" "$USERS_FILE" "$(feature_get UDP)" > "$work/config" || err "生成配置失败"
     step 2 4 "获取配置锁并确认配置未变化"
     users_before=$(sha256sum -- "$USERS_FILE")
     port_before=$(get_port)
@@ -1304,7 +1304,7 @@ do_upgrade() (
     write_socks5_cmd "$work/socks5"
     write_service "$work/service"
     port=$(bash "$work/socks5" _port)
-    bash "$work/socks5" _generate "$port" "$USERS_FILE" > "$work/config"
+    bash "$work/socks5" _generate "$port" "$USERS_FILE" "$(feature_get UDP)" > "$work/config"
     install -m 755 -- "$src" "$work/gost-routed"
     # 即使尚未创建正式策略，也先确认二进制实现校验契约。
     printf 'ingress\n' > "$work/probe"
