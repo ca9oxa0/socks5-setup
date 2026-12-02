@@ -306,7 +306,9 @@ EOF
 write_socks5_cmd() {
     cat > "$1" <<'SCRIPT'
 #!/usr/bin/env bash
-set -euo pipefail
+# socks5 管理命令需要在 trap/RETURN 边界处理临时目录；nounset 会在这些
+# 边界误报（函数 local 变量被 trap 引用），所以去掉 -u。
+set -eo pipefail
 
 CONFIG_DIR="/etc/socks5"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
