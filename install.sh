@@ -382,7 +382,6 @@ generate_config() {
         err "users.txt 中存在重复用户名或无法读取"
     fi
     if ! grep -q '.' "$users"; then
-        # 空用户配置即使绕过服务入口也不包含任何监听器。
         printf '# addr: ":%s"\nservices: []\n' "$port"
         return
     fi
@@ -396,7 +395,7 @@ services:
     auther: socks5-users
 YAML
     if [[ "$udp" == "1" ]]; then
-        printf '    udp: true\n'
+        printf '    metadata:\n      udp: true\n'
     fi
     cat <<YAML
   listener:
