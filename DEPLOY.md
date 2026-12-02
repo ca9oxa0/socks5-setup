@@ -210,6 +210,53 @@ sudo socks5 udp
 
 UDP 中继端口由服务在收到 ASSOCIATE 后动态分配，不需要额外放行防火墙；`gost-routed` 已支持把 UDP 转发套接字绑定到选定出口。多出口模式不支持 BIND、MUX BIND 和 GOST 私有 UDP Tunnel。
 
+### 5.6 HTTP 代理
+
+HTTP 代理同样是可选项，默认关闭（不监听 HTTP 端口，配置中不出现 `http-service`）。开启方式：
+
+```bash
+# 交互菜单：14) HTTP 代理
+sudo socks5
+
+# 或直接用子命令
+sudo socks5 http
+```
+
+启用时会提示端口，直接回车使用默认值（SOCKS5 端口 +1）；端口必须为 1-65535、不与 SOCKS5 端口重复且未被占用。状态记录在 `/etc/socks5/features`：
+
+```text
+UDP=0
+HTTP=1
+HTTP_PORT=18080
+```
+
+启用后 `config.yaml` 会在 `services` 下追加一个与 SOCKS5 共用认证表（`socks5-users`）的 HTTP 服务：
+
+```yaml
+- name: http-service
+  addr: ":18080"
+  handler:
+    type: http
+    auther: socks5-users
+  listener:
+    type: tcp
+```
+
+切换开关会自动重写配置、放行或回收对应 TCP 端口并重启服务；关闭后 `http-service` 会从配置中移除，HTTP 端口不再监听。
+
+客户端使用示例（与 SOCKS5 账号密码相同）：
+
+```bash
+# HTTP/HTTPS 目标
+curl -x http://user:pass@203.0.113.10:18080 https://api.ipify.org
+
+# 环境变量方式
+export http_proxy=http://user:pass@203.0.113.10:18080
+export https_proxy=$http_proxy
+```
+
+注意：HTTP 代理走系统默认出口，不参与 `/etc/socks5/routes.conf` 的用户名/接入 IP 多出口选路；需要按出口 IP 区分流量时请继续使用 SOCKS5。
+
 ## 6. 日常运维
 
 ### 6.1 状态与日志

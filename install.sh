@@ -67,18 +67,22 @@ curl_progress_flag() {
     fi
 }
 
-# FEATURES_FILE 存放协议级开关，每行 KEY=VALUE。只放 UDP=0/1 目前，
-# 但格式做成 key=value 方便以后扩展（比如 MUX、TLS 等）。
+# FEATURES_FILE 存放协议级开关，每行 KEY=VALUE。目前使用 UDP=0/1、HTTP=0/1、HTTP_PORT=端口。
+# 格式保持 key=value 以便扩展（比如 MUX、TLS 等）。
 feature_get() {
     # $1: key (比如 UDP)；返回 1 表示开启，0 表示关闭，无文件或缺 key 时返回 0。
     [[ -f "$FEATURES_FILE" ]] || { echo 0; return; }
     sed -nE "s/^[[:space:]]*${1}[[:space:]]*=[[:space:]]*([01])[[:space:]]*$/\1/p" "$FEATURES_FILE" | head -c1
     echo
 }
-feature_set() {
-    # $1: key  $2: value
+feature_text() {
+    # $1: key；读取非 0/1 的原始值（如 HTTP_PORT），缺失时输出空。
+    [[ -f "$FEATURES_FILE" ]] || return 0
+    sed -nE "s/^[[:space:]]*${1}[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p" "$FEATURES_FILE" | head -1
+}
+feature_put() {
+    # $1: key  $2: value（调用方负责校验取值）
     local key="$1" val="$2" tmp dir
-    [[ "$val" =~ ^[01]$ ]] || return 1
     dir=$(dirname "$FEATURES_FILE")
     mkdir -p -m 700 "$dir" || return 1
     tmp=$(mktemp "${FEATURES_FILE}.XXXXXX") || return 1
@@ -91,6 +95,11 @@ feature_set() {
     fi
     install -m 600 -- "$tmp" "$FEATURES_FILE"
     rm -f -- "$tmp"
+}
+feature_set() {
+    # $1: key  $2: value（仅 0/1）
+    [[ "$2" =~ ^[01]$ ]] || return 1
+    feature_put "$1" "$2"
 }
 
 check_root() {
@@ -336,19 +345,25 @@ step() {
 
 [[ $EUID -eq 0 ]] || err "请使用 root 权限运行"
 
-get_port() { sed -nE 's/^[[:space:]]*(# )?addr:[[:space:]]*"?:([0-9]+)"?[[:space:]]*$/\2/p' "$CONFIG_FILE"; }
+# 只取首个服务的端口：SOCKS5 服务始终排在 services 列表第一位。
+get_port() { sed -nE 's/^[[:space:]]*(# )?addr:[[:space:]]*"?:([0-9]+)"?[[:space:]]*$/\2/p' "$CONFIG_FILE" | head -1; }
 valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 
-# FEATURES_FILE 读写。格式为每行 KEY=VALUE；目前只有 UDP=0/1。
+# FEATURES_FILE 读写。格式为每行 KEY=VALUE；当前使用 UDP=0/1、HTTP=0/1、HTTP_PORT=端口。
 feature_get() {
     [[ -f "$FEATURES_FILE" ]] || { echo 0; return; }
     sed -nE "s/^[[:space:]]*${1}[[:space:]]*=[[:space:]]*([01])[[:space:]]*$/\1/p" "$FEATURES_FILE" | head -c1
     echo
 }
-feature_set() {
-    local key="$1" val="$2" tmp
-    [[ "$val" =~ ^[01]$ ]] || return 1
-    tmp=$(mktemp "${FEATURES_FILE}.XXXXXX")
+feature_text() {
+    [[ -f "$FEATURES_FILE" ]] || return 0
+    sed -nE "s/^[[:space:]]*${1}[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p" "$FEATURES_FILE" | head -1
+}
+feature_put() {
+    local key="$1" val="$2" tmp dir
+    dir=$(dirname "$FEATURES_FILE")
+    mkdir -p -m 700 "$dir" || return 1
+    tmp=$(mktemp "${FEATURES_FILE}.XXXXXX") || return 1
     touch "$FEATURES_FILE"
     if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$FEATURES_FILE"; then
         sed -E "s|^([[:space:]]*${key}[[:space:]]*=).*|\1${val}|" "$FEATURES_FILE" > "$tmp"
@@ -358,6 +373,10 @@ feature_set() {
     fi
     install -m 600 -- "$tmp" "$FEATURES_FILE"
     rm -f -- "$tmp"
+}
+feature_set() {
+    [[ "$2" =~ ^[01]$ ]] || return 1
+    feature_put "$1" "$2"
 }
 
 # JSON 风格双引号是合法的 YAML 字符串，必须逐字转义凭据。
@@ -377,7 +396,7 @@ valid_user() {
 }
 
 generate_config() {
-    local port="$1" users="$2" udp="${3:-0}" line user pass
+    local port="$1" users="$2" udp="${3:-0}" http="${4:-0}" http_port="${5:-}" line user pass
     valid_port "$port" || err "配置中的端口无效"
     [[ -f "$users" && -r "$users" ]] || err "找不到或无法读取 users.txt"
     if ! awk -F: 'length($0) && seen["u" $1]++ { exit 1 }' "$users"; then
@@ -388,6 +407,13 @@ generate_config() {
         return
     fi
     [[ "$udp" =~ ^[01]$ ]] || udp=0
+    [[ "$http" =~ ^[01]$ ]] || http=0
+    if [[ "$http" == "1" ]]; then
+        valid_port "$http_port" || err "HTTP 代理端口无效"
+        if (( 10#$http_port == 10#$port )); then err "HTTP 代理端口不能与 SOCKS5 端口相同"; fi
+    else
+        http_port=""
+    fi
     cat <<YAML
 services:
 - name: socks5-service
@@ -402,6 +428,19 @@ YAML
     cat <<YAML
   listener:
     type: tcp
+YAML
+    if [[ "$http" == "1" ]]; then
+        cat <<YAML
+- name: http-service
+  addr: ":${http_port}"
+  handler:
+    type: http
+    auther: socks5-users
+  listener:
+    type: tcp
+YAML
+    fi
+    cat <<YAML
 
 authers:
 - name: socks5-users
@@ -454,14 +493,19 @@ check_auth_config() {
     local expected
     # GOST 可将空认证表视作未启用认证；此时不启动任何监听器。
     has_users || { warn "没有有效用户，拒绝启动"; exit 78; }
-    expected=$(generate_config "$(get_port)" "$USERS_FILE" "$(feature_get UDP)") || exit 78
+    expected=$(generate_config "$(get_port)" "$USERS_FILE" "$(feature_get UDP)" \
+        "$(feature_get HTTP)" "$(feature_text HTTP_PORT)") || exit 78
     printf '%s\n' "$expected" | cmp -s - "$CONFIG_FILE" || err "认证配置与 users.txt 不一致"
 }
 
 start_service() {
-    local verb="$1" port pid attempt listeners
+    local verb="$1" port pid attempt listeners http_port=""
     port=$(get_port)
     valid_port "$port" || return 1
+    if [[ "$(feature_get HTTP)" == "1" ]]; then
+        http_port=$(feature_text HTTP_PORT)
+        valid_port "$http_port" || return 1
+    fi
     systemctl "$verb" "$SERVICE_NAME" || return 1
     # Type=simple 在 GOST 绑定端口前可能已经返回成功。
     for ((attempt=0; attempt<30; attempt++)); do
@@ -470,7 +514,13 @@ start_service() {
         pid=${pid#MainPID=}
         listeners=$(ss -H -ltnp "sport = :$port") || return 1
         if [[ "$pid" =~ ^[1-9][0-9]*$ && "$listeners" == *"pid=$pid,"* ]]; then
-            return 0
+            if [[ -z "$http_port" ]]; then
+                return 0
+            fi
+            listeners=$(ss -H -ltnp "sport = :$http_port") || return 1
+            if [[ "$listeners" == *"pid=$pid,"* ]]; then
+                return 0
+            fi
         fi
         sleep 0.1
     done
@@ -480,7 +530,8 @@ start_service() {
 update_users() {
     local work="$1" was_active=0 empty=0 udp
     udp=$(feature_get UDP)
-    generate_config "$(get_port)" "$work/users" "$udp" > "$work/config"
+    generate_config "$(get_port)" "$work/users" "$udp" \
+        "$(feature_get HTTP)" "$(feature_text HTTP_PORT)" > "$work/config"
     if grep -Fxq 'services: []' "$work/config"; then
         empty=1
     else
@@ -507,20 +558,23 @@ update_users() {
 }
 
 show_info() {
-    local ip port
+    local ip port http_port="" user pass
     ip="$(get_public_ip)"
     port="$(get_port)"
+    if [[ "$(feature_get HTTP)" == "1" ]]; then http_port="$(feature_text HTTP_PORT)"; fi
     echo ""
     echo -e "${BOLD}═══════════════════════════════════════${NC}"
     echo -e "${BOLD}       SOCKS5 节点信息${NC}"
     echo -e "${BOLD}═══════════════════════════════════════${NC}"
     echo -e " 服务器: ${CYAN}${ip}${NC}"
     echo -e " 端口:   ${CYAN}${port}${NC}"
+    [[ -n "$http_port" ]] && echo -e " HTTP:   ${CYAN}${http_port}${NC}"
     echo ""
     echo -e " ${BOLD}连接链接:${NC}"
     while IFS=: read -r user pass; do
         [[ -z "$user" ]] && continue
         echo -e "  ${GREEN}socks5://${user}:${pass}@${ip}:${port}${NC}"
+        [[ -n "$http_port" ]] && echo -e "  ${GREEN}http://${user}:${pass}@${ip}:${http_port}${NC}"
     done < "$USERS_FILE"
     echo -e "${BOLD}═══════════════════════════════════════${NC}"
     echo ""
@@ -776,17 +830,81 @@ udp_menu() {
     exec 9>"$CONFIG_DIR/.lock"
     flock -x 9
 
-    # 1) 写 FEATURES_FILE
-    feature_set UDP "$new_udp"
-    msg "UDP 协议支持: $( (( new_udp )) && echo '已启用' || echo '未启用' )"
-
-    # 2) 重写 config.yaml
+    # 1) 先按目标值生成配置，失败时不改动任何状态
     work=$(mktemp -d "$CONFIG_DIR/.udp.XXXXXX")
     trap 'rm -rf -- "$work"' RETURN
-    generate_config "$port" "$USERS_FILE" "$new_udp" > "$work/config"
+    generate_config "$port" "$USERS_FILE" "$new_udp" \
+        "$(feature_get HTTP)" "$(feature_text HTTP_PORT)" > "$work/config"
     install -m 600 -- "$work/config" "$CONFIG_FILE"
+    feature_set UDP "$new_udp"
+    msg "UDP 协议支持: $( if (( new_udp )); then echo '已启用'; else echo '未启用'; fi )"
 
-    # 3) 重启服务
+    # 2) 重启服务
+    check_service
+    start_service restart || { err "服务未监听预期端口，请查看服务日志"; return 1; }
+    msg "服务已重启"
+    return 0
+}
+
+# HTTP 代理开关。启用时在同一认证表下额外监听 HTTP 代理端口，默认关闭。
+http_menu() {
+    local current new_choice new_http http_port port work action_label default_port answer
+    current=$(feature_get HTTP)
+    http_port=$(feature_text HTTP_PORT)
+
+    echo ""
+    if [[ "$current" == "1" ]]; then
+        info "当前 HTTP 代理: 已启用 (端口 ${http_port:-未知})"
+        action_label="关闭"
+    else
+        info "当前 HTTP 代理: 未启用"
+        action_label="启用"
+    fi
+    read -rp "要${action_label} HTTP 代理吗? (y/N): " new_choice ||
+        { info "未更改"; return 0; }
+    [[ "${new_choice,,}" == "y" ]] || { info "未更改"; return 0; }
+
+    port=$(get_port) || { err "无法读取当前端口"; return 1; }
+    if [[ "$current" == "1" ]]; then
+        new_http=0
+    else
+        new_http=1
+        default_port=$(( 10#$port + 1 ))
+        if (( default_port > 65535 )); then default_port=$(( 10#$port - 1 )); fi
+        while :; do
+            IFS= read -rp "HTTP 代理端口 (回车默认 ${http_port:-$default_port}): " answer ||
+                { info "未更改"; return 0; }
+            answer=${answer:-${http_port:-$default_port}}
+            if ! valid_port "$answer"; then warn "端口必须是 1-65535 的数字"; continue; fi
+            answer=$((10#$answer))
+            if (( answer == 10#$port )); then warn "HTTP 端口不能与 SOCKS5 端口相同"; continue; fi
+            if ss -H -ltn "sport = :${answer}" 2>/dev/null | grep -q ":${answer}[[:space:]]"; then
+                warn "端口 ${answer} 已被占用，请选择其他端口"; continue
+            fi
+            http_port=$answer
+            break
+        done
+    fi
+
+    exec 9>"$CONFIG_DIR/.lock"
+    flock -x 9
+
+    # 1) 先按目标值生成配置，失败时不改动任何状态
+    work=$(mktemp -d "$CONFIG_DIR/.http.XXXXXX")
+    trap 'rm -rf -- "$work"' RETURN
+    generate_config "$port" "$USERS_FILE" "$(feature_get UDP)" "$new_http" "$http_port" > "$work/config"
+    install -m 600 -- "$work/config" "$CONFIG_FILE"
+    feature_set HTTP "$new_http"
+    if (( new_http )); then
+        feature_put HTTP_PORT "$http_port"
+        open_port "$http_port"
+        msg "HTTP 代理: 已启用 (端口 ${http_port})"
+    else
+        close_port "$http_port"
+        msg "HTTP 代理: 未启用"
+    fi
+
+    # 2) 重启服务
     check_service
     start_service restart || { err "服务未监听预期端口，请查看服务日志"; return 1; }
     msg "服务已重启"
@@ -903,6 +1021,19 @@ open_port() {
     fi
 }
 
+close_port() {
+    local port="$1"
+    [[ -n "$port" ]] || return 0
+    if command -v ufw >/dev/null 2>&1; then ufw delete allow "$port"/tcp >/dev/null 2>&1 || true; fi
+    if command -v firewall-cmd >/dev/null 2>&1; then
+        firewall-cmd --permanent --remove-port="${port}/tcp" >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        iptables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+    fi
+}
+
 # 事务在子 shell 中执行，失败不会退出菜单；返回 2 表示取消。
 port_apply() (
     local current cur new work active=0 users_before port_before
@@ -925,7 +1056,8 @@ port_apply() (
     step 1 4 "生成并校验新配置"
     work=$(mktemp -d "$CONFIG_DIR/.port.XXXXXX") || err "无法创建临时目录"
     trap 'rm -rf -- "$work"' EXIT
-    bash "${BASH_SOURCE[0]}" _generate "$new" "$USERS_FILE" "$(feature_get UDP)" > "$work/config" || err "生成配置失败"
+    bash "${BASH_SOURCE[0]}" _generate "$new" "$USERS_FILE" "$(feature_get UDP)" \
+        "$(feature_get HTTP)" "$(feature_text HTTP_PORT)" > "$work/config" || err "生成配置失败"
     step 2 4 "获取配置锁并确认配置未变化"
     users_before=$(sha256sum -- "$USERS_FILE")
     port_before=$(get_port)
@@ -1012,11 +1144,11 @@ display_width() {
     done
 }
 
-# 三列网格：序号右对齐、标签左对齐，列宽按最长标签统一，避免中文宽度导致的错行。
+# 四列网格：序号右对齐、标签左对齐，列宽按最长标签统一，避免中文宽度导致的错行。
 print_menu_grid() {
-    local -a nums=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 0)
-    local -a labels=(状态 连接信息 用户列表 启动 停止 重启 添加 删除 出口配置
-                     查看日志 修改端口 升级 "UDP 协议" 卸载 退出)
+    local -a nums=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0)
+    local -a labels=(状态 连接信息 用户列表 启动 停止 重启 添加 删除
+                     出口配置 查看日志 修改端口 升级 "UDP 协议" "HTTP 代理" 卸载 退出)
     local i maxw=0 text width pad cellw spaces row=""
     for ((i=0; i<${#labels[@]}; i++)); do
         display_width "${labels[i]}"
@@ -1026,7 +1158,7 @@ print_menu_grid() {
     for ((i=0; i<${#nums[@]}; i++)); do
         printf -v text '%3s) %s' "${nums[i]}" "${labels[i]}"
         row+="$text"
-        if (( (i + 1) % 3 == 0 )); then
+        if (( (i + 1) % 4 == 0 )); then
             printf '%s\n' "$row"
             row=""
         else
@@ -1048,13 +1180,16 @@ show_menu() {
     while :; do
         active=$(systemctl is-active "$SERVICE_NAME" 2>/dev/null) || true
         port=$(get_port 2>/dev/null) || true
-        local udp_text="TCP-only"
-        [[ "$(feature_get UDP)" == "1" ]] && udp_text="TCP+UDP"
+        local proto_text="TCP"
+        [[ "$(feature_get UDP)" == "1" ]] && proto_text="TCP+UDP"
+        if [[ "$(feature_get HTTP)" == "1" ]]; then
+            if [[ "$proto_text" == "TCP" ]]; then proto_text="TCP+HTTP"; else proto_text+="+HTTP"; fi
+        fi
         printf '\nSOCKS5 管理菜单  |  服务: %s  |  端口: %s  |  协议: %s\n\n' \
-            "${active:-未知}" "${port:-未知}" "$udp_text"
+            "${active:-未知}" "${port:-未知}" "$proto_text"
         print_menu_grid
         printf '\n'
-        IFS= read -rp "请选择 [0-14]: " choice || return 0
+        IFS= read -rp "请选择 [0-15]: " choice || return 0
         case "$choice" in
             0) return 0 ;;
             1) menu_run status ;;
@@ -1070,7 +1205,8 @@ show_menu() {
             11) port_menu ;;
             12) upgrade_menu ;;
             13) udp_menu ;;
-            14) menu_run uninstall; if [[ ! -d "$CONFIG_DIR" ]]; then return 0; fi ;;
+            14) http_menu ;;
+            15) menu_run uninstall; if [[ ! -d "$CONFIG_DIR" ]]; then return 0; fi ;;
             *) warn "无效的选项" ;;
         esac
     done
@@ -1080,8 +1216,9 @@ if (( $# == 0 )) && [[ -t 0 && -t 1 ]]; then set -- menu; fi
 case "${1:-help}" in
     menu) show_menu ;;
     udp) udp_menu ;;
+    http) http_menu ;;
     _menu_action) menu_action "$2" ;;
-    _generate) generate_config "$2" "$3" "${4:-0}" ;;
+    _generate) generate_config "$2" "$3" "${4:-0}" "${5:-0}" "${6:-}" ;;
     _port) get_port ;;
     _route_check) check_route "$2" "${3:-}" ;;
     _check) check_service ;;
@@ -1175,9 +1312,12 @@ case "${1:-help}" in
         info "当前用户列表:"
         _ip="$(get_public_ip)"
         _port="$(get_port)"
+        _http_port=""
+        if [[ "$(feature_get HTTP)" == "1" ]]; then _http_port="$(feature_text HTTP_PORT)"; fi
         while IFS=: read -r user pass; do
             [[ -z "$user" ]] && continue
             echo -e "  ${CYAN}${user}${NC} -> socks5://${user}:${pass}@${_ip}:${_port}"
+            [[ -n "$_http_port" ]] && echo -e "  ${CYAN}${user}${NC} -> http://${user}:${pass}@${_ip}:${_http_port}"
         done < "$USERS_FILE"
         echo ""
         ;;
@@ -1187,6 +1327,7 @@ case "${1:-help}" in
         read -rp "确认卸载? (y/N): " confirm
         if [[ "${confirm,,}" == "y" ]]; then
             _port="$(get_port)" 2>/dev/null || _port=""
+            _http_port="$(feature_text HTTP_PORT)" 2>/dev/null || _http_port=""
             systemctl stop "$SERVICE_NAME" 2>/dev/null || true
             systemctl disable "$SERVICE_NAME" 2>/dev/null || true
             rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
@@ -1194,16 +1335,8 @@ case "${1:-help}" in
             rm -f "$GOST_BIN" "$ROUTED_BIN"
             rm -rf "$CONFIG_DIR"
             # 清理防火墙（SOCKS5 UDP relay 用动态端口，server 端无需额外 UDP 规则）
-            if [[ -n "${_port:-}" ]]; then
-                if command -v ufw &>/dev/null; then ufw delete allow "$_port"/tcp 2>/dev/null || true; fi
-                if command -v firewall-cmd &>/dev/null; then
-                    firewall-cmd --permanent --remove-port="${_port}/tcp" 2>/dev/null || true
-                    firewall-cmd --reload 2>/dev/null || true
-                fi
-                if command -v iptables &>/dev/null; then
-                    iptables -D INPUT -p tcp --dport "$_port" -j ACCEPT 2>/dev/null || true
-                fi
-            fi
+            close_port "$_port"
+            close_port "$_http_port"
             rm -f "/usr/local/bin/socks5"
             msg "卸载完成"
         else
@@ -1225,6 +1358,7 @@ case "${1:-help}" in
         echo "  socks5 del        删除用户"
         echo "  socks5 list       用户列表"
         echo "  socks5 udp        切换 UDP 中继开关"
+        echo "  socks5 http       切换 HTTP 代理开关"
         echo "  socks5 uninstall  卸载"
         echo ""
         ;;
@@ -1348,7 +1482,8 @@ do_upgrade() (
     write_socks5_cmd "$work/socks5"
     write_service "$work/service"
     port=$(bash "$work/socks5" _port)
-    bash "$work/socks5" _generate "$port" "$USERS_FILE" "$(feature_get UDP)" > "$work/config"
+    bash "$work/socks5" _generate "$port" "$USERS_FILE" "$(feature_get UDP)" \
+        "$(feature_get HTTP)" "$(feature_text HTTP_PORT)" > "$work/config"
     install -m 755 -- "$src" "$work/gost-routed"
     # 即使尚未创建正式策略，也先确认二进制实现校验契约。
     printf 'ingress\n' > "$work/probe"
@@ -1490,7 +1625,32 @@ do_install() (
     read -rp "$(echo -e "${CYAN}[?]${NC} 启用 UDP 协议支持（SOCKS5 UDP 中继）？(y/N): ")" udp_choice
     [[ "${udp_choice,,}" == "y" ]] && S5_UDP=1
     feature_set UDP "$S5_UDP"
-    msg "UDP 协议支持: $( (( S5_UDP )) && echo '已启用' || echo '未启用' )"
+    msg "UDP 协议支持: $( if (( S5_UDP )); then echo '已启用'; else echo '未启用'; fi )"
+
+    # HTTP 代理开关（默认关闭；启用时在同一认证表下额外监听一个 HTTP 代理端口）
+    local http_choice="" S5_HTTP=0 S5_HTTP_PORT="" default_http
+    read -rp "$(echo -e "${CYAN}[?]${NC} 启用 HTTP 代理（HTTP CONNECT/转发）？(y/N): ")" http_choice
+    if [[ "${http_choice,,}" == "y" ]]; then
+        default_http=$(( S5_PORT + 1 ))
+        if (( default_http > 65535 )); then default_http=$(( S5_PORT - 1 )); fi
+        while :; do
+            read -rp "$(echo -e "${CYAN}[?]${NC} HTTP 代理端口 (回车默认 ${default_http}): ")" S5_HTTP_PORT
+            S5_HTTP_PORT="${S5_HTTP_PORT:-$default_http}"
+            if ! valid_port "$S5_HTTP_PORT"; then warn "端口必须是 1-65535 的数字"; S5_HTTP_PORT=""; continue; fi
+            S5_HTTP_PORT=$((10#$S5_HTTP_PORT))
+            if (( S5_HTTP_PORT == S5_PORT )); then
+                warn "HTTP 端口不能与 SOCKS5 端口相同"; S5_HTTP_PORT=""; continue
+            fi
+            if ss -tlnp | grep -q ":${S5_HTTP_PORT} "; then
+                warn "端口 ${S5_HTTP_PORT} 已被占用，请更换"; S5_HTTP_PORT=""; continue
+            fi
+            break
+        done
+        S5_HTTP=1
+        feature_put HTTP_PORT "$S5_HTTP_PORT"
+    fi
+    feature_set HTTP "$S5_HTTP"
+    msg "HTTP 代理: $( if (( S5_HTTP )); then echo "已启用 (端口 ${S5_HTTP_PORT})"; else echo '未启用'; fi )"
 
     echo ""
     info "开始安装..."
@@ -1503,7 +1663,7 @@ do_install() (
     trap 'rm -rf -- "$work"' EXIT
     write_socks5_cmd "$work/socks5"
     printf '%s:%s\n' "$S5_USER" "$S5_PASS" > "$work/users"
-    bash "$work/socks5" _generate "$S5_PORT" "$work/users" "$S5_UDP" > "$work/config"
+    bash "$work/socks5" _generate "$S5_PORT" "$work/users" "$S5_UDP" "$S5_HTTP" "$S5_HTTP_PORT" > "$work/config"
     bash "$work/socks5" _route_check "$ROUTED_BIN"
     write_service "$work/service"
 
@@ -1520,6 +1680,7 @@ do_install() (
 
     step 4 5 "配置防火墙"
     configure_firewall "$S5_PORT"
+    if (( S5_HTTP )); then configure_firewall "$S5_HTTP_PORT"; fi
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
 
@@ -1544,9 +1705,17 @@ do_install() (
     echo -e "  用户名:  ${CYAN}${S5_USER}${NC}"
     echo -e "  密码:    ${CYAN}${S5_PASS}${NC}"
     echo -e "  UDP:     $(( S5_UDP ))"
+    if (( S5_HTTP )); then
+        echo -e "  HTTP:    1 (端口 ${CYAN}${S5_HTTP_PORT}${NC})"
+    else
+        echo -e "  HTTP:    0"
+    fi
     echo ""
     echo -e "  ${BOLD}连接链接:${NC}"
     echo -e "  ${GREEN}${BOLD}socks5://${S5_USER}:${S5_PASS}@${PUBLIC_IP}:${S5_PORT}${NC}"
+    if (( S5_HTTP )); then
+        echo -e "  ${GREEN}${BOLD}http://${S5_USER}:${S5_PASS}@${PUBLIC_IP}:${S5_HTTP_PORT}${NC}"
+    fi
     echo ""
     echo -e "${BOLD}═══════════════════════════════════════════${NC}"
     echo -e "  管理菜单: ${CYAN}socks5${NC}（命令帮助：socks5 help）"

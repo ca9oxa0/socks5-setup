@@ -364,7 +364,7 @@ fi''', self.bindir)
             with self.subTest(args=args):
                 output = self.assert_menu_ok("not-an-option\n0\n", *args)
                 self.assertIn("SOCKS5", output)
-                self.assertGreaterEqual(len(re.findall(r"(?m)^\s*10[.)、]", output)), 2)
+                self.assertGreaterEqual(output.count("10)"), 2)
         self.assert_menu_ok("" if WINDOWS else "\x04", "menu")
 
     def test_menu_status_and_service_actions(self):
@@ -398,7 +398,7 @@ fi''', self.bindir)
 
     def test_menu_add_confirmation_and_password_input(self):
         password = "fixture-bob-do-not-echo"
-        exchange = (("请选择 [0-14]:", "7\n"), ("用户名", "bob\n"), ("密码", password + "\n"))
+        exchange = (("请选择 [0-15]:", "7\n"), ("用户名", "bob\n"), ("密码", password + "\n"))
         canceled = self.assert_menu_ok("0\n", exchange=(*exchange, ("确认添加用户?", "\n")))
         self.assertNotIn(password, canceled)
         self.assertEqual(self.users.read_text(encoding="utf-8"), ALICE + "\n")
@@ -446,13 +446,42 @@ fi''', self.bindir)
         self.assert_ok(result)
         self.assertNotIn("udp: true", self.yaml.read_text(encoding="utf-8"))
 
+    def test_menu_http_toggle(self):
+        self.write(self.root / "active", "")
+        features = self.config / "features"
+        self.assertFalse(features.exists())
+        self.assert_menu_ok("14\ny\n18443\n0\n")
+        text = features.read_text(encoding="utf-8")
+        self.assertIn("HTTP=1", text)
+        self.assertIn("HTTP_PORT=18443", text)
+        config = self.yaml.read_text(encoding="utf-8")
+        self.assertIn("type: http", config)
+        self.assertIn('":18443"', config)
+        self.assertNotIn("udp: true", config)
+        self.assert_menu_ok("14\ny\n0\n")
+        self.assertIn("HTTP=0", features.read_text(encoding="utf-8"))
+        self.assertNotIn("type: http", self.yaml.read_text(encoding="utf-8"))
+
+    def test_http_subcommand_toggle_and_users_preserved(self):
+        self.write(self.root / "active", "")
+        features = self.config / "features"
+        result = self.cli("http", data="y\n18443\n")
+        self.assert_ok(result)
+        self.assertIn("HTTP=1", features.read_text(encoding="utf-8"))
+        self.assertEqual(self.users.read_text(encoding="utf-8"), ALICE + "\n")
+        self.assertIn("http-service", self.yaml.read_text(encoding="utf-8"))
+        result = self.cli("http", data="y\n")
+        self.assert_ok(result)
+        self.assertIn("HTTP=0", features.read_text(encoding="utf-8"))
+        self.assertNotIn("http-service", self.yaml.read_text(encoding="utf-8"))
+
     def test_menu_uninstall_cancel_then_confirm(self):
         before = self.yaml.read_bytes()
-        self.assert_menu_ok("14\n\n0\n")
+        self.assert_menu_ok("15\n\n0\n")
         self.assertEqual(self.yaml.read_bytes(), before)
         self.assertNotIn("systemctl disable", self.log())
         self.assertNotIn("systemctl stop", self.log())
-        self.assert_menu_ok("14\ny\n0\n")
+        self.assert_menu_ok("15\ny\n0\n")
         for path in (self.config, self.command, self.unit, self.bindir / "gost", self.bindir / "gost-routed"):
             self.assertFalse(path.exists(), str(path))
         self.assertIn("systemctl disable socks5-proxy", self.log())
