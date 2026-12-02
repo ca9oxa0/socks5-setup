@@ -25,6 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/ca9oxa0/socks5-setup/main/install.s
 - ✅ 开机自启（systemd）
 - ✅ 检测并放行防火墙端口（ufw/firewalld/iptables）
 - ✅ 多用户管理
+- ✅ 可选 SOCKS5 UDP 中继（安装时选择，可随时用菜单或 `socks5 udp` 切换）
 - ✅ 一键卸载
 - ✅ 安装完成输出 `socks5://` 连接链接
 
@@ -37,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/ca9oxa0/socks5-setup/main/install.s
  4) 启动   5) 停止       6) 重启
  7) 添加   8) 删除       9) 出口配置
 10) 查看日志  11) 修改端口  12) 升级
-13) 卸载   0) 退出
+13) UDP协议   14) 卸载    0) 退出
 ```
 
 菜单和所有子命令都需要 root。菜单中的「用户列表」只显示用户名；「连接信息」以及 `socks5 info`、`socks5 list` 会输出包含密码的 `socks5://` 链接，`socks5 add` 也会输出新账号链接，请只在可信终端中查看。菜单添加用户时密码输入不回显；命令行 `socks5 add` 在终端中输入的密码会回显。重要变更会先显示预览或确认提示，直接回车表示取消；执行失败时可重试或返回。`socks5`/`socks5 menu` 需要交互式终端，管道或脚本中请使用子命令。
@@ -66,6 +67,7 @@ socks5 restart     # 重启服务
 socks5 add         # 添加用户
 socks5 del         # 删除用户
 socks5 list        # 查看用户列表（输出含密码链接）
+socks5 udp         # 切换 SOCKS5 UDP 中继开关
 socks5 uninstall   # 一键卸载
 socks5 help        # 查看命令帮助
 ```
@@ -146,7 +148,7 @@ curl -x socks5://user:pass@ip:port https://httpbin.org/ip
 - 配置的是**本机 IP**，不是虚拟机未持有的公网 IP。如果云厂商做了 SNAT，还要核对每个本机地址对应的公网出口。如果多个公网入口经 DNAT 后到达同一个本机地址，接入 IP 模式无法区分它们。
 - 监听端口和用户仍沿用现有配置。请在云安全组和主机防火墙只放行受信客户端。
 - 出口策略只决定转发使用的源地址，不按域名或端口限制目标（仍受下述地址族约束）；需要额外访问控制时，请在 GOST 配置或上游防火墙实现。
-- 标准安装默认仅启用 TCP CONNECT。不要直接编辑 `/etc/socks5/config.yaml`：`socks5` 会按 `users.txt` 重新生成并比对配置，手改会被判为“认证配置与 users.txt 不一致”并以退出码 78 拒绝启动。UDP ASSOCIATE 需要单独维护的 GOST 配置和服务（见 [全新部署指引](DEPLOY.md) 的 UDP 边界）；启用后转发套接字同样绑定选定出口，客户端还需能访问 UDP 中继端口。多出口模式不支持 BIND、MUX BIND 和 GOST 私有 UDP Tunnel。
+- 标准安装默认仅启用 TCP CONNECT；安装时或在菜单 `13) UDP协议` / `sudo socks5 udp` 可开启 SOCKS5 UDP ASSOCIATE，开关状态记录在 `/etc/socks5/features`（`UDP=0/1`）。不要直接编辑 `/etc/socks5/config.yaml`：`socks5` 会按 `users.txt` 和 `features` 重新生成并比对配置，手改会被判为“认证配置与 users.txt 不一致”并以退出码 78 拒绝启动。UDP 中继端口由服务在收到 ASSOCIATE 后动态分配，无需额外放行防火墙；开启 UDP 后转发套接字同样绑定选定出口。多出口模式不支持 BIND、MUX BIND 和 GOST 私有 UDP Tunnel。
 
 `gost-routed` 是基础安装的扩展二进制，不能单独作为服务运行；且只有 `/etc/socks5/routes.conf` 存在时服务才会切换到它。全新机器按以下顺序执行：
 

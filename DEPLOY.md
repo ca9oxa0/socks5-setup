@@ -192,11 +192,23 @@ sudo socks5 restart
 
 恢复策略：把备份移回 `routes.conf`，再 `sudo socks5 restart`。升级前可备份 `/usr/local/bin/gost-routed`；升级失败时脚本会自动回滚，手动恢复后需重启服务。
 
-### 5.5 UDP 边界
+### 5.5 UDP 支持
 
-管理命令会按 `users.txt` 重新生成 `/etc/socks5/config.yaml` 并逐字比对；直接加 `handler.metadata.udp: true` 会被判为“认证配置与 users.txt 不一致”，服务以退出码 78 拒绝启动。
+UDP 是安装时可选的开关，默认关闭（TCP-only）。开启方式：
 
-需要 UDP ASSOCIATE 时，只能另行维护独立的 GOST 配置和服务（不通过 `socks5` 菜单管理），并放行 UDP 中继端口；`gost-routed` 已支持把 UDP 转发套接字绑定到选定出口。多出口模式不支持 BIND、MUX BIND 和 GOST 私有 UDP Tunnel。
+```bash
+# 交互菜单：13) UDP协议
+sudo socks5
+
+# 或直接用子命令
+sudo socks5 udp
+```
+
+开关状态保存在 `/etc/socks5/features`（内容为 `UDP=1` 或 `UDP=0`），切换时会自动重写 `config.yaml`（在 `handler.metadata.udp` 下写入 `true`）并重启服务。
+
+`/etc/socks5/config.yaml` 由 `socks5` 按 `users.txt` 与 `features` 重新生成并逐字比对，不要手工编辑；手改会被判为“认证配置与 users.txt 不一致”，服务以退出码 78 拒绝启动。
+
+UDP 中继端口由服务在收到 ASSOCIATE 后动态分配，不需要额外放行防火墙；`gost-routed` 已支持把 UDP 转发套接字绑定到选定出口。多出口模式不支持 BIND、MUX BIND 和 GOST 私有 UDP Tunnel。
 
 ## 6. 日常运维
 

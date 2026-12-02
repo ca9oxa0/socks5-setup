@@ -766,7 +766,8 @@ udp_menu() {
     echo ""
     info "当前 UDP 协议支持: ${udp_old_text}"
     if [[ "$current" == "1" ]]; then action_label="关闭"; else action_label="启用"; fi
-    read -rp "要${action_label} UDP 协议支持吗? (y/N): " new_choice
+    read -rp "要${action_label} UDP 协议支持吗? (y/N): " new_choice ||
+        { info "未更改"; return 0; }
     [[ "${new_choice,,}" == "y" ]] || { info "未更改"; return 0; }
 
     new_udp=$(( current == 1 ? 0 : 1 ))
@@ -998,12 +999,10 @@ upgrade_menu() {
 
 show_menu() {
     local choice active port
-    [[ -t 0 && -t 1 ]] || { warn "管理菜单推荐在交互式终端中运行；当前以非交互模式运行" >&2; }
+    [[ -t 0 && -t 1 ]] || err "管理菜单需要交互式终端，请使用 socks5 help 查看命令"
     while :; do
         active=$(systemctl is-active "$SERVICE_NAME" 2>/dev/null) || true
         port=$(get_port 2>/dev/null) || true
-        local udp_label=$(( $(feature_get UDP) ))
-        udp_label=$(( udp_label ? 1 : 0 ))  # 规范化成 0/1
         local udp_text="TCP-only"
         [[ "$(feature_get UDP)" == "1" ]] && udp_text="TCP+UDP"
         printf '\nSOCKS5 管理菜单  |  服务: %s  |  端口: %s  |  协议: %s\n' "${active:-未知}" "${port:-未知}" "$udp_text"
@@ -1037,6 +1036,7 @@ show_menu() {
 if (( $# == 0 )) && [[ -t 0 && -t 1 ]]; then set -- menu; fi
 case "${1:-help}" in
     menu) show_menu ;;
+    udp) udp_menu ;;
     _menu_action) menu_action "$2" ;;
     _generate) generate_config "$2" "$3" "${4:-0}" ;;
     _port) get_port ;;
@@ -1181,6 +1181,7 @@ case "${1:-help}" in
         echo "  socks5 add        添加用户"
         echo "  socks5 del        删除用户"
         echo "  socks5 list       用户列表"
+        echo "  socks5 udp        切换 UDP 中继开关"
         echo "  socks5 uninstall  卸载"
         echo ""
         ;;
