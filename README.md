@@ -149,7 +149,7 @@ curl -x socks5://user:pass@ip:port https://httpbin.org/ip
 - 配置的是**本机 IP**，不是虚拟机未持有的公网 IP。如果云厂商做了 SNAT，还要核对每个本机地址对应的公网出口。如果多个公网入口经 DNAT 后到达同一个本机地址，接入 IP 模式无法区分它们。
 - 监听端口和用户仍沿用现有配置。请在云安全组和主机防火墙只放行受信客户端。
 - 出口策略只决定转发使用的源地址，不按域名或端口限制目标（仍受下述地址族约束）；需要额外访问控制时，请在 GOST 配置或上游防火墙实现。
-- 标准安装默认仅启用 TCP CONNECT；安装时或在菜单 `13) UDP协议` / `sudo socks5 udp` 可开启 SOCKS5 UDP ASSOCIATE，开关状态记录在 `/etc/socks5/features`（`UDP=0/1`）。HTTP 代理默认关闭，安装时或在菜单 `14) HTTP 代理` / `sudo socks5 http` 可开启，启用后在同一认证表下额外监听一个 HTTP 代理端口（默认 SOCKS5 端口 +1，可自定义）；状态记录为 `/etc/socks5/features` 中的 `HTTP=0/1` 与 `HTTP_PORT=端口`。不要直接编辑 `/etc/socks5/config.yaml`：`socks5` 会按 `users.txt` 和 `features` 重新生成并比对配置，手改会被判为“认证配置与 users.txt 不一致”并以退出码 78 拒绝启动。UDP 中继端口由服务在收到 ASSOCIATE 后动态分配，无需额外放行防火墙；HTTP 代理端口会随开关自动放行/回收。开启 UDP 后转发套接字同样绑定选定出口，HTTP 代理始终使用默认出口。多出口模式不支持 BIND、MUX BIND 和 GOST 私有 UDP Tunnel。
+- 标准安装默认仅启用 TCP CONNECT；安装时或在菜单 `13) UDP协议` / `sudo socks5 udp` 可开启 SOCKS5 UDP ASSOCIATE，开关状态记录在 `/etc/socks5/features`（`UDP=0/1`）。HTTP 代理默认关闭，安装时或在菜单 `14) HTTP 代理` / `sudo socks5 http` 可开启，启用后在同一认证表下额外监听一个 HTTP 代理端口（默认 SOCKS5 端口 +1，可自定义）；状态记录为 `/etc/socks5/features` 中的 `HTTP=0/1` 与 `HTTP_PORT=端口`。不要直接编辑 `/etc/socks5/config.yaml`：`socks5` 会按 `users.txt` 和 `features` 重新生成并比对配置，手改会被判为“认证配置与 users.txt 不一致”并以退出码 78 拒绝启动。UDP 中继端口由服务在收到 ASSOCIATE 后动态分配，无需额外放行防火墙；HTTP 代理端口会随开关自动放行/回收。开启 UDP 后 SOCKS5 转发套接字同样绑定选定出口；HTTP 代理也与 SOCKS5 共用同一份出口策略（按认证用户名或接入 IP 选路），但 HTTP 的 UDP 转发不支持绑定出口，开启选路时会返回 501。多出口模式不支持 BIND、MUX BIND 和 GOST 私有 UDP Tunnel。
 
 `gost-routed` 是基础安装的扩展二进制，不能单独作为服务运行；且只有 `/etc/socks5/routes.conf` 存在时服务才会切换到它。全新机器按以下顺序执行：
 
@@ -174,7 +174,7 @@ curl -fsSL https://raw.githubusercontent.com/ca9oxa0/socks5-setup/main/install.s
 ```bash
 sudo bash /etc/socks5/installer.sh upgrade          # 自动选择与 uname -m 匹配的最新资产
 sudo bash /etc/socks5/installer.sh upgrade latest   # 同上，显式写法
-sudo bash /etc/socks5/installer.sh upgrade https://github.com/ca9oxa0/socks5-setup/releases/download/v3.0.0-rc10-routed.1/gost-routed-linux-amd64
+sudo bash /etc/socks5/installer.sh upgrade https://github.com/ca9oxa0/socks5-setup/releases/download/v3.0.0-rc10-routed.2/gost-routed-linux-amd64
 ```
 
 `upgrade` 和菜单「升级」都接受 `https://` 地址或本地绝对路径，只允许 HTTPS。在线模式读取最近 30 个发布（含预发布），按当前架构匹配完整的二进制文件名；没有匹配资产或 GitHub API 限流时会提示改用显式地址。下载内容会先通过路由契约校验，再替换程序并保留端口和用户，失败时恢复原安装。安装或升级成功后，脚本还会把自身保存到 `/etc/socks5/installer.sh` 供菜单复用；无法读取自身时（如 `curl ... | sudo bash`）自动下载最新脚本。
@@ -198,6 +198,8 @@ bob=192.0.2.11
 
 例如两人都连接 `192.0.2.10:1080`，`alice` 的流量仍从 `192.0.2.10` 发出，`bob` 的流量从 `192.0.2.11` 发出。先用 `sudo socks5 add` 添加凭据，再为该用户配置映射。没有映射的用户即使认证成功，也不能建立转发。出口绑定失败不会改用另一地址。删除用户后，管理命令不会代改策略文件；如果不想让未来同名账号继承该出口，请同时移除旧映射。
 
+启用 HTTP 代理后（`sudo socks5 http`），HTTP 客户端使用相同的 `用户名:密码` 也会按该映射选择出口，例如 `curl -x http://alice:密码@192.0.2.10:18080 https://api.ipify.org`。HTTP 认证必须开启，否则用户名模式无法识别账号。
+
 ### 规则二：出口与接入 IP 相同
 
 `/etc/socks5/routes.conf` 只写 `ingress`，不填用户名或 IP 列表：
@@ -208,7 +210,7 @@ ingress
 
 同一个用户连 `192.0.2.10:1080` 或 `192.0.2.11:1080`，本机出口分别绑定 `192.0.2.10` 或 `192.0.2.11`。接入 IP 是 VPS 套接字实际收到的本地目的地址，不是客户端的源地址。两种模式互斥；单条会话仅绑定一个源地址，不能跨地址族转发。绑定的是代理转发套接字；VPS 的系统 DNS 查询、管理请求及其他进程的流量不受这些规则控制。
 
-目标必须与接入地址同族：IPv4 接入只能访问 IPv4 字面地址或有 A 记录的域名，IPv6 接入只能访问 IPv6 字面地址或有 AAAA 记录的域名。缺少同族地址时，请求以 SOCKS 状态码 `8`（地址类型不支持）拒绝，日志提示 `has no IPv4 address` / `has no IPv6 address`，不会改用其他出口。经 `127.0.0.1` 等回环地址接入时，绑定回环源地址无法访问外部网络，请从 VPS 的公网或业务内网地址连接。映射行允许缩进及等号两侧空白。
+目标必须与接入地址同族：IPv4 接入只能访问 IPv4 字面地址或有 A 记录的域名，IPv6 接入只能访问 IPv6 字面地址或有 AAAA 记录的域名。缺少同族地址时，请求以 SOCKS 状态码 `8`（地址类型不支持）拒绝，日志提示 `has no IPv4 address` / `has no IPv6 address`，不会改用其他出口。经 `127.0.0.1` 等回环地址接入时，绑定回环源地址无法访问外部网络，请从 VPS 的公网或业务内网地址连接。映射行允许缩进及等号两侧空白。启用 HTTP 代理后，HTTP 客户端连接到哪个入口地址，出口同样绑定该地址。
 
 ### 生效和回滚
 

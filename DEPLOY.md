@@ -129,6 +129,15 @@ curl -sS --max-time 15 --socks5-hostname '<用户名>:<密码>@127.0.0.1:<端口
 
 回环地址只适合“按用户名”模式；接入 IP 模式绑定回环源地址无法访问外网，会失败。
 
+若已开启 HTTP 代理（第 5.6 节），用相同账号验证：
+
+```bash
+# 按用户名模式
+curl -sS --max-time 15 -x 'http://<用户名>:<密码>@127.0.0.1:<HTTP端口>' https://api.ipify.org
+# 按接入 IP 模式
+curl -sS --max-time 15 -x 'http://<用户名>:<密码>@<入口IP>:<HTTP端口>' https://api.ipify.org
+```
+
 再完成以下检查：
 
 - 未映射账号：临时添加一个用户，不写入策略，连接应被拒绝；测试后删除该用户。
@@ -171,6 +180,7 @@ ingress
 - 两种模式互斥；单条会话只绑定一个源地址。
 - 目标必须与源地址同族：IPv4 源只能访问 IPv4 字面地址或有 A 记录的域名，反之亦然；否则以 SOCKS 状态码 8 拒绝，日志提示 `has no IPv4 address` / `is not IPv4`。
 - 绑定失败不会改用其他出口。
+- SOCKS5 与 HTTP 代理共用同一份策略；HTTP 的 UDP 转发不支持绑定出口，开启选路时返回 501。
 - 只影响代理转发套接字；系统 DNS、管理请求和其他进程流量不受控制。
 - 策略只决定源地址，不按域名或端口限制目标；需要目标 ACL 时在 GOST 配置或上游防火墙实现。
 
@@ -255,7 +265,19 @@ export http_proxy=http://user:pass@203.0.113.10:18080
 export https_proxy=$http_proxy
 ```
 
-注意：HTTP 代理走系统默认出口，不参与 `/etc/socks5/routes.conf` 的用户名/接入 IP 多出口选路；需要按出口 IP 区分流量时请继续使用 SOCKS5。
+HTTP 代理与 SOCKS5 共用 `/etc/socks5/routes.conf` 的出口策略：
+
+- `username` 模式按 `Proxy-Authorization` 中的用户名映射出口；未开启 HTTP 认证时无法识别账号，请求返回 403。
+- `ingress` 模式按客户端实际连接的入口地址绑定出口，用法与 SOCKS5 相同。
+- HTTP 的 UDP 转发暂不支持绑定出口，开启选路时返回 501；需要 UDP 多出口时使用 SOCKS5。
+
+按用户名模式的验收示例：
+
+```bash
+# alice 与 bob 应回显各自映射的出口 IP
+curl -x http://alice:<密码>@127.0.0.1:18080 https://api.ipify.org
+curl -x http://bob:<密码>@127.0.0.1:18080 https://api.ipify.org
+```
 
 ## 6. 日常运维
 
@@ -328,6 +350,8 @@ sudo socks5 uninstall
 | 用户名出口 | 映射账号经回环连接 | 回显映射 IP |
 | 未映射拒绝 | 未映射账号连接 | 失败/拒绝 |
 | 接入 IP 出口 | 经入口 IP 连接 | 回显该入口 IP |
+| HTTP 用户名出口 | 映射账号经 HTTP 代理连接 | 回显映射 IP |
+| HTTP 接入 IP 出口 | 经入口 IP 连接 HTTP 端口 | 回显该入口 IP |
 | IPv6 出口 | 经 IPv6 入口连接 `api64.ipify.org` | 回显 IPv6 |
 | 跨地址族 | IPv4 出口访问 IPv6 字面地址 | SOCKS 状态码 8 |
 | 默认回滚 | 移走 `routes.conf` 并重启 | 恢复系统默认出口 |

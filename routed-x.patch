@@ -22,6 +22,87 @@ index f9fa73c..ca461f0 100644
  	listenOpts := []listener.Option{
  		listener.AddrOption(cfg.Addr),
  		listener.AutherOption(auther),
+diff --git a/handler/http/handler.go b/handler/http/handler.go
+index fd6249a..ad1147a 100644
+--- a/handler/http/handler.go
++++ b/handler/http/handler.go
+@@ -21,6 +21,7 @@ import (
+ 	"github.com/go-gost/core/handler"
+ 	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
++	socks5 "github.com/go-gost/x/handler/socks/v5"
+ 	netpkg "github.com/go-gost/x/internal/net"
+ 	auth_util "github.com/go-gost/x/internal/util/auth"
+ 	sx "github.com/go-gost/x/internal/util/selector"
+@@ -128,8 +129,9 @@ func (h *httpHandler) handleRequest(ctx context.Context, conn net.Conn, req *htt
+ 	fields := map[string]any{
+ 		"dst": addr,
+ 	}
+-	if u, _, _ := h.basicProxyAuth(req.Header.Get("Proxy-Authorization"), log); u != "" {
+-		fields["user"] = u
++	username, _, _ := h.basicProxyAuth(req.Header.Get("Proxy-Authorization"), log)
++	if username != "" {
++		fields["user"] = username
+ 	}
+ 	log = log.WithFields(fields)
+ 
+@@ -154,6 +156,19 @@ func (h *httpHandler) handleRequest(ctx context.Context, conn net.Conn, req *htt
+ 	}
+ 	ctx = auth_util.ContextWithID(ctx, auth_util.ID(id))
+ 
++	// 与 SOCKS5 共用同一份出口策略：按认证用户名或接入 IP 解析源地址。
++	var source *net.TCPAddr
++	if socks5.SourceRoutingEnabled() {
++		var serr error
++		source, serr = socks5.SourceFor(conn.LocalAddr(), username, h.options.Auther != nil)
++		if serr != nil {
++			log.Error(serr)
++			resp.StatusCode = http.StatusForbidden
++			resp.Write(conn)
++			return serr
++		}
++	}
++
+ 	if h.options.Bypass != nil && h.options.Bypass.Contains(ctx, network, addr) {
+ 		resp.StatusCode = http.StatusForbidden
+ 
+@@ -167,6 +182,12 @@ func (h *httpHandler) handleRequest(ctx context.Context, conn net.Conn, req *htt
+ 	}
+ 
+ 	if network == "udp" {
++		if source != nil {
++			// HTTP 的 UDP 转发暂不支持绑定出口，拒绝而不是悄悄走默认出口。
++			resp.StatusCode = http.StatusNotImplemented
++			resp.Write(conn)
++			return fmt.Errorf("http source routing: udp is not supported")
++		}
+ 		return h.handleUDP(ctx, conn, log)
+ 	}
+ 
+@@ -189,9 +210,21 @@ func (h *httpHandler) handleRequest(ctx context.Context, conn net.Conn, req *htt
+ 		ctx = sx.ContextWithHash(ctx, &sx.Hash{Source: addr})
+ 	}
+ 
+-	cc, err := h.router.Dial(ctx, network, addr)
++	var (
++		cc  net.Conn
++		err error
++	)
++	if source != nil {
++		cc, err = socks5.DialRoutedTCP(ctx, h.router, addr, source)
++	} else {
++		cc, err = h.router.Dial(ctx, network, addr)
++	}
+ 	if err != nil {
+-		resp.StatusCode = http.StatusServiceUnavailable
++		status := http.StatusServiceUnavailable
++		if strings.Contains(err.Error(), "source routing") && strings.Contains(err.Error(), "address") {
++			status = http.StatusBadGateway
++		}
++		resp.StatusCode = status
+ 
+ 		if log.IsLevelEnabled(logger.TraceLevel) {
+ 			dump, _ := httputil.DumpResponse(resp, false)
 diff --git a/handler/socks/v5/connect.go b/handler/socks/v5/connect.go
 index ad4e0e3..9de6c2a 100644
 --- a/handler/socks/v5/connect.go
@@ -161,10 +242,10 @@ index f4b4e86..ee50969 100644
  		resp := gosocks5.NewUserPassResponse(gosocks5.UserPassVer, gosocks5.Succeeded)
 diff --git a/handler/socks/v5/source_route.go b/handler/socks/v5/source_route.go
 new file mode 100644
-index 0000000..6ac3da4
+index 0000000..1766463
 --- /dev/null
 +++ b/handler/socks/v5/source_route.go
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,209 @@
 +package v5
 +
 +import (
@@ -287,8 +368,19 @@ index 0000000..6ac3da4
 +	return ip.IsValid() && !ip.IsUnspecified() && !ip.IsMulticast() && ip.String() != "255.255.255.255"
 +}
 +
++// SourceFor resolves the exit source address for a connection accepted on local.
++// username is the authenticated identity; authenticated must report whether
++// authentication succeeded (or is not required).
++func SourceFor(local net.Addr, username string, authenticated bool) (*net.TCPAddr, error) {
++	return routePolicy.sourceFor(local, username, authenticated)
++}
++
 +func (p *sourcePolicy) source(local net.Addr, s *serverSelector) (*net.TCPAddr, error) {
-+	if !s.authenticated {
++	return p.sourceFor(local, s.username, s.authenticated)
++}
++
++func (p *sourcePolicy) sourceFor(local net.Addr, username string, authenticated bool) (*net.TCPAddr, error) {
++	if !authenticated {
 +		return nil, errors.New("socks5 source routing: authentication required")
 +	}
 +	localTCP, ok := local.(*net.TCPAddr)
@@ -297,7 +389,7 @@ index 0000000..6ac3da4
 +	}
 +	ip := localTCP.AddrPort().Addr().Unmap()
 +	if p.mode == "username" {
-+		ip, ok = p.users[s.username]
++		ip, ok = p.users[username]
 +		if !ok {
 +			return nil, errors.New("socks5 source routing: no mapping for authenticated username")
 +		}
@@ -316,7 +408,13 @@ index 0000000..6ac3da4
 +}
 +
 +func (h *socks5Handler) dialRoutedTCP(ctx context.Context, address string, source *net.TCPAddr) (net.Conn, error) {
-+	opts := h.router.Options()
++	return DialRoutedTCP(ctx, h.router, address, source)
++}
++
++// DialRoutedTCP dials address with the given local source address,
++// keeping the destination in the same address family as the source.
++func DialRoutedTCP(ctx context.Context, router *chain.Router, address string, source *net.TCPAddr) (net.Conn, error) {
++	opts := router.Options()
 +	address, err := chain.Resolve(ctx, "ip", address, opts.Resolver, opts.HostMapper, opts.Logger)
 +	if err != nil {
 +		return nil, err
