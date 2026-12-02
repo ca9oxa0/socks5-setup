@@ -234,23 +234,21 @@ rand_str() {
 
 # ============ 防火墙 ============
 configure_firewall() {
-    local port="$1" udp="${2:-0}"
-    info "配置防火墙 (端口: ${port}, UDP: ${udp})..."
+    local port="$1"
+    info "配置防火墙 (端口: ${port})..."
 
     # ufw
     if command -v ufw &>/dev/null && ufw status | grep -q "active"; then
         ufw allow "$port"/tcp >/dev/null 2>&1
-        [[ "$udp" == "1" ]] && ufw allow "$port"/udp >/dev/null 2>&1
-        msg "ufw 已放行端口 ${port}${udp:+ (TCP+UDP)}"
+        msg "ufw 已放行端口 ${port}"
         return
     fi
 
     # firewalld
     if command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
         firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1
-        [[ "$udp" == "1" ]] && firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1
         firewall-cmd --reload >/dev/null 2>&1
-        msg "firewalld 已放行端口 ${port}${udp:+ (TCP+UDP)}"
+        msg "firewalld 已放行端口 ${port}"
         return
     fi
 
@@ -259,13 +257,10 @@ configure_firewall() {
         if ! iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; then
             iptables -I INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null
         fi
-        if [[ "$udp" == "1" ]] && ! iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null; then
-            iptables -I INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null
-        fi
         if command -v iptables-save &>/dev/null; then
             iptables-save > /etc/iptables.rules 2>/dev/null || true
         fi
-        msg "iptables 已放行端口 ${port}${udp:+ (TCP+UDP)}"
+        msg "iptables 已放行端口 ${port}"
         return
     fi
 
@@ -273,19 +268,16 @@ configure_firewall() {
 }
 
 remove_firewall_rule() {
-    local port="$1" udp="${2:-0}"
+    local port="$1"
     if command -v ufw &>/dev/null && ufw status | grep -q "active"; then
         ufw delete allow "$port"/tcp >/dev/null 2>&1 || true
-        [[ "$udp" == "1" ]] && ufw delete allow "$port"/udp >/dev/null 2>&1 || true
     fi
     if command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
         firewall-cmd --permanent --remove-port="${port}/tcp" >/dev/null 2>&1 || true
-        [[ "$udp" == "1" ]] && firewall-cmd --permanent --remove-port="${port}/udp" >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true
     fi
     if command -v iptables &>/dev/null; then
         iptables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
-        [[ "$udp" == "1" ]] && iptables -D INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
     fi
 }
 
@@ -402,22 +394,14 @@ services:
   handler:
     type: socks5
     auther: socks5-users
-  listener:
-    type: tcp
 YAML
     if [[ "$udp" == "1" ]]; then
-        cat <<YAML
-- name: socks5-udp
-  addr: ":${port}"
-  handler:
-    type: socks5
-    auther: socks5-users
-  listener:
-    type: udp
-YAML
+        printf '    udp: true\n'
     fi
-    printf '\n'
     cat <<YAML
+  listener:
+    type: tcp
+
 authers:
 - name: socks5-users
   auths:
@@ -474,7 +458,7 @@ check_auth_config() {
 }
 
 start_service() {
-    local verb="$1" port pid attempt listeners udp_ok=1
+    local verb="$1" port pid attempt listeners
     port=$(get_port)
     valid_port "$port" || return 1
     systemctl "$verb" "$SERVICE_NAME" || return 1
@@ -485,12 +469,6 @@ start_service() {
         pid=${pid#MainPID=}
         listeners=$(ss -H -ltnp "sport = :$port") || return 1
         if [[ "$pid" =~ ^[1-9][0-9]*$ && "$listeners" == *"pid=$pid,"* ]]; then
-            if [[ "$(feature_get UDP)" == "1" ]]; then
-                local udp_listeners
-                udp_listeners=$(ss -H -lunp "sport = :$port") || true
-                [[ -z "$udp_listeners" ]] && udp_ok=0 || udp_ok=1
-            fi
-            (( udp_ok )) || continue
             return 0
         fi
         sleep 0.1
@@ -777,7 +755,8 @@ route_apply() (
     msg "出口策略已应用"
 )
 
-# UDP 协议开关。切换时：写 FEATURES_FILE → 重写 config.yaml（generate_config 自动加/删 UDP listener）→ 防火墙放行或清理 UDP 规则 → 重启服务。
+# UDP 协议开关。切换时：写 FEATURES_FILE → 重写 config.yaml（generate_config 自动加/删 handler.udp）→ 重启服务。
+# SOCKS5 UDP relay 使用动态中继端口（server 端不额外监听 UDP 端口），防火墙无需改动。
 udp_menu() {
     local current new_choice new_udp port work udp_old_text udp_new_text
     current=$(feature_get UDP)
@@ -805,29 +784,7 @@ udp_menu() {
     generate_config "$port" "$USERS_FILE" "$new_udp" > "$work/config"
     install -m 600 -- "$work/config" "$CONFIG_FILE"
 
-    # 3) 防火墙规则：启用时放行 UDP，关闭时清理 UDP 规则。
-    if [[ "$new_udp" == "1" ]]; then
-        if command -v ufw &>/dev/null && ufw status | grep -q "active"; then
-            ufw allow "$port"/udp >/dev/null 2>&1
-        elif command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
-            firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1
-            firewall-cmd --reload >/dev/null 2>&1
-        elif command -v iptables &>/dev/null; then
-            iptables -I INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
-            command -v iptables-save &>/dev/null && iptables-save > /etc/iptables.rules 2>/dev/null || true
-        fi
-    else
-        if command -v ufw &>/dev/null && ufw status | grep -q "active"; then
-            ufw delete allow "$port"/udp >/dev/null 2>&1 || true
-        elif command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
-            firewall-cmd --permanent --remove-port="${port}/udp" >/dev/null 2>&1 || true
-            firewall-cmd --reload >/dev/null 2>&1 || true
-        elif command -v iptables &>/dev/null; then
-            iptables -D INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
-        fi
-    fi
-
-    # 4) 重启服务
+    # 3) 重启服务
     check_service
     start_service restart || { err "服务未监听预期端口，请查看服务日志"; return 1; }
     msg "服务已重启"
@@ -1186,27 +1143,21 @@ case "${1:-help}" in
         read -rp "确认卸载? (y/N): " confirm
         if [[ "${confirm,,}" == "y" ]]; then
             _port="$(get_port)" 2>/dev/null || _port=""
-            _udp="$(feature_get UDP)" 2>/dev/null || _udp="0"
             systemctl stop "$SERVICE_NAME" 2>/dev/null || true
             systemctl disable "$SERVICE_NAME" 2>/dev/null || true
             rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
             systemctl daemon-reload
             rm -f "$GOST_BIN" "$ROUTED_BIN"
             rm -rf "$CONFIG_DIR"
-            # 清理防火墙
+            # 清理防火墙（SOCKS5 UDP relay 用动态端口，server 端无需额外 UDP 规则）
             if [[ -n "${_port:-}" ]]; then
-                if command -v ufw &>/dev/null; then
-                    ufw delete allow "$_port"/tcp 2>/dev/null || true
-                    [[ "$_udp" == "1" ]] && ufw delete allow "$_port"/udp 2>/dev/null || true
-                fi
+                if command -v ufw &>/dev/null; then ufw delete allow "$_port"/tcp 2>/dev/null || true; fi
                 if command -v firewall-cmd &>/dev/null; then
                     firewall-cmd --permanent --remove-port="${_port}/tcp" 2>/dev/null || true
-                    [[ "$_udp" == "1" ]] && firewall-cmd --permanent --remove-port="${_port}/udp" 2>/dev/null || true
                     firewall-cmd --reload 2>/dev/null || true
                 fi
                 if command -v iptables &>/dev/null; then
                     iptables -D INPUT -p tcp --dport "$_port" -j ACCEPT 2>/dev/null || true
-                    [[ "$_udp" == "1" ]] && iptables -D INPUT -p udp --dport "$_port" -j ACCEPT 2>/dev/null || true
                 fi
             fi
             rm -f "/usr/local/bin/socks5"
@@ -1523,7 +1474,7 @@ do_install() (
     save_installer
 
     step 4 5 "配置防火墙"
-    configure_firewall "$S5_PORT" "$S5_UDP"
+    configure_firewall "$S5_PORT"
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
 
