@@ -996,7 +996,7 @@ upgrade_menu() {
 
 show_menu() {
     local choice active port
-    [[ -t 0 && -t 1 ]] || err "管理菜单需要交互式终端，请使用 socks5 help 查看命令"
+    [[ -t 0 && -t 1 ]] || { warn "管理菜单推荐在交互式终端中运行；当前以非交互模式运行" >&2; }
     while :; do
         active=$(systemctl is-active "$SERVICE_NAME" 2>/dev/null) || true
         port=$(get_port 2>/dev/null) || true
