@@ -30,6 +30,8 @@ INSTALL_DIR="/usr/local/bin"
 CONFIG_DIR="/etc/socks5"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
 USERS_FILE="${CONFIG_DIR}/users.txt"
+FEATURES_FILE="${CONFIG_DIR}/features"
+ROUTE_FILE="${CONFIG_DIR}/routes.conf"
 SERVICE_NAME="socks5-proxy"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 GOST_BIN="${INSTALL_DIR}/gost"
@@ -63,6 +65,30 @@ curl_progress_flag() {
     else
         echo "--silent --show-error"
     fi
+}
+
+# FEATURES_FILE 存放协议级开关，每行 KEY=VALUE。只放 UDP=0/1 目前，
+# 但格式做成 key=value 方便以后扩展（比如 MUX、TLS 等）。
+feature_get() {
+    # $1: key (比如 UDP)；返回 1 表示开启，0 表示关闭，无文件或缺 key 时返回 0。
+    [[ -f "$FEATURES_FILE" ]] || { echo 0; return; }
+    sed -nE "s/^[[:space:]]*${1}[[:space:]]*=[[:space:]]*([01])[[:space:]]*$/\1/p" "$FEATURES_FILE" | head -c1
+    echo
+}
+feature_set() {
+    # $1: key  $2: value
+    local key="$1" val="$2" tmp
+    [[ "$val" =~ ^[01]$ ]] || return 1
+    tmp=$(mktemp "${FEATURES_FILE}.XXXXXX")
+    touch "$FEATURES_FILE"
+    if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$FEATURES_FILE"; then
+        sed -E "s|^([[:space:]]*${key}[[:space:]]*=).*|\1${val}|" "$FEATURES_FILE" > "$tmp"
+    else
+        cp -p "$FEATURES_FILE" "$tmp"
+        printf '%s=%s\n' "$key" "$val" >> "$tmp"
+    fi
+    install -m 600 -- "$tmp" "$FEATURES_FILE"
+    rm -f -- "$tmp"
 }
 
 check_root() {
@@ -206,21 +232,23 @@ rand_str() {
 
 # ============ 防火墙 ============
 configure_firewall() {
-    local port="$1"
-    info "配置防火墙 (端口: ${port})..."
+    local port="$1" udp="${2:-0}"
+    info "配置防火墙 (端口: ${port}, UDP: ${udp})..."
 
     # ufw
     if command -v ufw &>/dev/null && ufw status | grep -q "active"; then
         ufw allow "$port"/tcp >/dev/null 2>&1
-        msg "ufw 已放行端口 ${port}"
+        [[ "$udp" == "1" ]] && ufw allow "$port"/udp >/dev/null 2>&1
+        msg "ufw 已放行端口 ${port}${udp:+ (TCP+UDP)}"
         return
     fi
 
     # firewalld
     if command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
         firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1
+        [[ "$udp" == "1" ]] && firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1
         firewall-cmd --reload >/dev/null 2>&1
-        msg "firewalld 已放行端口 ${port}"
+        msg "firewalld 已放行端口 ${port}${udp:+ (TCP+UDP)}"
         return
     fi
 
@@ -228,12 +256,14 @@ configure_firewall() {
     if command -v iptables &>/dev/null; then
         if ! iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; then
             iptables -I INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null
-            # 保存规则
-            if command -v iptables-save &>/dev/null; then
-                iptables-save > /etc/iptables.rules 2>/dev/null || true
-            fi
-            msg "iptables 已放行端口 ${port}"
         fi
+        if [[ "$udp" == "1" ]] && ! iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null; then
+            iptables -I INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null
+        fi
+        if command -v iptables-save &>/dev/null; then
+            iptables-save > /etc/iptables.rules 2>/dev/null || true
+        fi
+        msg "iptables 已放行端口 ${port}${udp:+ (TCP+UDP)}"
         return
     fi
 
@@ -241,16 +271,19 @@ configure_firewall() {
 }
 
 remove_firewall_rule() {
-    local port="$1"
+    local port="$1" udp="${2:-0}"
     if command -v ufw &>/dev/null && ufw status | grep -q "active"; then
         ufw delete allow "$port"/tcp >/dev/null 2>&1 || true
+        [[ "$udp" == "1" ]] && ufw delete allow "$port"/udp >/dev/null 2>&1 || true
     fi
     if command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
         firewall-cmd --permanent --remove-port="${port}/tcp" >/dev/null 2>&1 || true
+        [[ "$udp" == "1" ]] && firewall-cmd --permanent --remove-port="${port}/udp" >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true
     fi
     if command -v iptables &>/dev/null; then
         iptables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+        [[ "$udp" == "1" ]] && iptables -D INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
     fi
 }
 
@@ -284,6 +317,7 @@ set -euo pipefail
 CONFIG_DIR="/etc/socks5"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
 USERS_FILE="${CONFIG_DIR}/users.txt"
+FEATURES_FILE="${CONFIG_DIR}/features"
 ROUTE_FILE="${CONFIG_DIR}/routes.conf"
 SERVICE_NAME="socks5-proxy"
 GOST_BIN="/usr/local/bin/gost"
@@ -309,6 +343,27 @@ step() {
 get_port() { sed -nE 's/^[[:space:]]*(# )?addr:[[:space:]]*"?:([0-9]+)"?[[:space:]]*$/\2/p' "$CONFIG_FILE"; }
 valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 
+# FEATURES_FILE 读写。格式为每行 KEY=VALUE；目前只有 UDP=0/1。
+feature_get() {
+    [[ -f "$FEATURES_FILE" ]] || { echo 0; return; }
+    sed -nE "s/^[[:space:]]*${1}[[:space:]]*=[[:space:]]*([01])[[:space:]]*$/\1/p" "$FEATURES_FILE" | head -c1
+    echo
+}
+feature_set() {
+    local key="$1" val="$2" tmp
+    [[ "$val" =~ ^[01]$ ]] || return 1
+    tmp=$(mktemp "${FEATURES_FILE}.XXXXXX")
+    touch "$FEATURES_FILE"
+    if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$FEATURES_FILE"; then
+        sed -E "s|^([[:space:]]*${key}[[:space:]]*=).*|\1${val}|" "$FEATURES_FILE" > "$tmp"
+    else
+        cp -p "$FEATURES_FILE" "$tmp"
+        printf '%s=%s\n' "$key" "$val" >> "$tmp"
+    fi
+    install -m 600 -- "$tmp" "$FEATURES_FILE"
+    rm -f -- "$tmp"
+}
+
 # JSON 风格双引号是合法的 YAML 字符串，必须逐字转义凭据。
 yaml_string() {
     local value="$1"
@@ -326,17 +381,18 @@ valid_user() {
 }
 
 generate_config() {
-    local port="$1" line user pass
+    local port="$1" users="$2" udp="${3:-0}" line user pass
     valid_port "$port" || err "配置中的端口无效"
-    [[ -f "$2" && -r "$2" ]] || err "找不到或无法读取 users.txt"
-    if ! awk -F: 'length($0) && seen["u" $1]++ { exit 1 }' "$2"; then
+    [[ -f "$users" && -r "$users" ]] || err "找不到或无法读取 users.txt"
+    if ! awk -F: 'length($0) && seen["u" $1]++ { exit 1 }' "$users"; then
         err "users.txt 中存在重复用户名或无法读取"
     fi
-    if ! grep -q '.' "$2"; then
+    if ! grep -q '.' "$users"; then
         # 空用户配置即使绕过服务入口也不包含任何监听器。
         printf '# addr: ":%s"\nservices: []\n' "$port"
         return
     fi
+    [[ "$udp" =~ ^[01]$ ]] || udp=0
     cat <<YAML
 services:
 - name: socks5-service
@@ -346,7 +402,20 @@ services:
     auther: socks5-users
   listener:
     type: tcp
-
+YAML
+    if [[ "$udp" == "1" ]]; then
+        cat <<YAML
+- name: socks5-udp
+  addr: ":${port}"
+  handler:
+    type: socks5
+    auther: socks5-users
+  listener:
+    type: udp
+YAML
+    fi
+    printf '\n'
+    cat <<YAML
 authers:
 - name: socks5-users
   auths:
@@ -359,7 +428,7 @@ YAML
             err "users.txt 中存在无效凭据"
         fi
         printf '  - username: %s\n    password: %s\n' "$(yaml_string "$user")" "$(yaml_string "$pass")"
-    done < "$2"
+    done < "$users"
 }
 
 has_users() { [[ -s "$USERS_FILE" ]] && LC_ALL=C grep -q '^.\+:.' "$USERS_FILE"; }
@@ -398,12 +467,12 @@ check_auth_config() {
     local expected
     # GOST 可将空认证表视作未启用认证；此时不启动任何监听器。
     has_users || { warn "没有有效用户，拒绝启动"; exit 78; }
-    expected=$(generate_config "$(get_port)" "$USERS_FILE") || exit 78
+    expected=$(generate_config "$(get_port)" "$USERS_FILE" "$(feature_get UDP)") || exit 78
     printf '%s\n' "$expected" | cmp -s - "$CONFIG_FILE" || err "认证配置与 users.txt 不一致"
 }
 
 start_service() {
-    local verb="$1" port pid attempt listeners
+    local verb="$1" port pid attempt listeners udp_ok=1
     port=$(get_port)
     valid_port "$port" || return 1
     systemctl "$verb" "$SERVICE_NAME" || return 1
@@ -414,6 +483,12 @@ start_service() {
         pid=${pid#MainPID=}
         listeners=$(ss -H -ltnp "sport = :$port") || return 1
         if [[ "$pid" =~ ^[1-9][0-9]*$ && "$listeners" == *"pid=$pid,"* ]]; then
+            if [[ "$(feature_get UDP)" == "1" ]]; then
+                local udp_listeners
+                udp_listeners=$(ss -H -lunp "sport = :$port") || true
+                [[ -z "$udp_listeners" ]] && udp_ok=0 || udp_ok=1
+            fi
+            (( udp_ok )) || continue
             return 0
         fi
         sleep 0.1
@@ -422,8 +497,9 @@ start_service() {
 }
 
 update_users() {
-    local work="$1" was_active=0 empty=0
-    generate_config "$(get_port)" "$work/users" > "$work/config"
+    local work="$1" was_active=0 empty=0 udp
+    udp=$(feature_get UDP)
+    generate_config "$(get_port)" "$work/users" "$udp" > "$work/config"
     if grep -Fxq 'services: []' "$work/config"; then
         empty=1
     else
@@ -699,6 +775,63 @@ route_apply() (
     msg "出口策略已应用"
 )
 
+# UDP 协议开关。切换时：写 FEATURES_FILE → 重写 config.yaml（generate_config 自动加/删 UDP listener）→ 防火墙放行或清理 UDP 规则 → 重启服务。
+udp_menu() {
+    local current new_choice new_udp port work udp_old_text udp_new_text
+    current=$(feature_get UDP)
+    udp_old_text=$(( current == 1 ? 1 : 0 ))
+    [[ "$current" == "1" ]] && udp_old_text="已启用 (TCP+UDP)" || udp_old_text="未启用 (TCP-only)"
+
+    echo ""
+    info "当前 UDP 协议支持: ${udp_old_text}"
+    read -rp "要"$(( current == 1 ? '关闭' : '启用' ))" UDP 协议支持吗? (y/N): " new_choice
+    [[ "${new_choice,,}" == "y" ]] || { info "未更改"; return 0; }
+
+    new_udp=$(( current == 1 ? 0 : 1 ))
+
+    port=$(get_port) || { err "无法读取当前端口"; return 1; }
+    exec 9>"$CONFIG_DIR/.lock"
+    flock -x 9
+
+    # 1) 写 FEATURES_FILE
+    feature_set UDP "$new_udp"
+    msg "UDP 协议支持: $( (( new_udp )) && echo '已启用' || echo '未启用' )"
+
+    # 2) 重写 config.yaml
+    work=$(mktemp -d "$CONFIG_DIR/.udp.XXXXXX")
+    trap 'rm -rf -- "$work"' RETURN
+    generate_config "$port" "$USERS_FILE" "$new_udp" > "$work/config"
+    install -m 600 -- "$work/config" "$CONFIG_FILE"
+
+    # 3) 防火墙规则：启用时放行 UDP，关闭时清理 UDP 规则。
+    if [[ "$new_udp" == "1" ]]; then
+        if command -v ufw &>/dev/null && ufw status | grep -q "active"; then
+            ufw allow "$port"/udp >/dev/null 2>&1
+        elif command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
+            firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1
+            firewall-cmd --reload >/dev/null 2>&1
+        elif command -v iptables &>/dev/null; then
+            iptables -I INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
+            command -v iptables-save &>/dev/null && iptables-save > /etc/iptables.rules 2>/dev/null || true
+        fi
+    else
+        if command -v ufw &>/dev/null && ufw status | grep -q "active"; then
+            ufw delete allow "$port"/udp >/dev/null 2>&1 || true
+        elif command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
+            firewall-cmd --permanent --remove-port="${port}/udp" >/dev/null 2>&1 || true
+            firewall-cmd --reload >/dev/null 2>&1 || true
+        elif command -v iptables &>/dev/null; then
+            iptables -D INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
+        fi
+    fi
+
+    # 4) 重启服务
+    check_service
+    start_service restart || { err "服务未监听预期端口，请查看服务日志"; return 1; }
+    msg "服务已重启"
+    return 0
+}
+
 route_menu() {
     local choice action mode ip user rc=0
     local -a users=()
@@ -909,13 +1042,17 @@ show_menu() {
     while :; do
         active=$(systemctl is-active "$SERVICE_NAME" 2>/dev/null) || true
         port=$(get_port 2>/dev/null) || true
-        printf '\nSOCKS5 管理菜单  |  服务: %s  |  端口: %s\n' "${active:-未知}" "${port:-未知}"
+        local udp_label=$(( $(feature_get UDP) ))
+        udp_label=$(( udp_label ? 1 : 0 ))  # 规范化成 0/1
+        local udp_text="TCP-only"
+        [[ "$(feature_get UDP)" == "1" ]] && udp_text="TCP+UDP"
+        printf '\nSOCKS5 管理菜单  |  服务: %s  |  端口: %s  |  协议: %s\n' "${active:-未知}" "${port:-未知}" "$udp_text"
         printf '%s\n' '  1) 状态   2) 连接信息   3) 用户列表' \
             '  4) 启动   5) 停止       6) 重启' \
             '  7) 添加   8) 删除       9) 出口配置' \
             ' 10) 查看日志  11) 修改端口  12) 升级' \
-            ' 13) 卸载   0) 退出'
-        IFS= read -rp "请选择 [0-13]: " choice || return 0
+            ' 13) UDP协议   14) 卸载    0) 退出'
+        IFS= read -rp "请选择 [0-14]: " choice || return 0
         case "$choice" in
             0) return 0 ;;
             1) menu_run status ;;
@@ -930,7 +1067,8 @@ show_menu() {
             10) logs_menu ;;
             11) port_menu ;;
             12) upgrade_menu ;;
-            13) menu_run uninstall; if [[ ! -d "$CONFIG_DIR" ]]; then return 0; fi ;;
+            13) udp_menu ;;
+            14) menu_run uninstall; if [[ ! -d "$CONFIG_DIR" ]]; then return 0; fi ;;
             *) warn "无效的选项" ;;
         esac
     done
@@ -940,7 +1078,7 @@ if (( $# == 0 )) && [[ -t 0 && -t 1 ]]; then set -- menu; fi
 case "${1:-help}" in
     menu) show_menu ;;
     _menu_action) menu_action "$2" ;;
-    _generate) generate_config "$2" "$3" ;;
+    _generate) generate_config "$2" "$3" "${4:-0}" ;;
     _port) get_port ;;
     _route_check) check_route "$2" "${3:-}" ;;
     _check) check_service ;;
@@ -1046,6 +1184,7 @@ case "${1:-help}" in
         read -rp "确认卸载? (y/N): " confirm
         if [[ "${confirm,,}" == "y" ]]; then
             _port="$(get_port)" 2>/dev/null || _port=""
+            _udp="$(feature_get UDP)" 2>/dev/null || _udp="0"
             systemctl stop "$SERVICE_NAME" 2>/dev/null || true
             systemctl disable "$SERVICE_NAME" 2>/dev/null || true
             rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
@@ -1054,13 +1193,18 @@ case "${1:-help}" in
             rm -rf "$CONFIG_DIR"
             # 清理防火墙
             if [[ -n "${_port:-}" ]]; then
-                if command -v ufw &>/dev/null; then ufw delete allow "$_port"/tcp 2>/dev/null || true; fi
+                if command -v ufw &>/dev/null; then
+                    ufw delete allow "$_port"/tcp 2>/dev/null || true
+                    [[ "$_udp" == "1" ]] && ufw delete allow "$_port"/udp 2>/dev/null || true
+                fi
                 if command -v firewall-cmd &>/dev/null; then
                     firewall-cmd --permanent --remove-port="${_port}/tcp" 2>/dev/null || true
+                    [[ "$_udp" == "1" ]] && firewall-cmd --permanent --remove-port="${_port}/udp" 2>/dev/null || true
                     firewall-cmd --reload 2>/dev/null || true
                 fi
                 if command -v iptables &>/dev/null; then
                     iptables -D INPUT -p tcp --dport "$_port" -j ACCEPT 2>/dev/null || true
+                    [[ "$_udp" == "1" ]] && iptables -D INPUT -p udp --dport "$_port" -j ACCEPT 2>/dev/null || true
                 fi
             fi
             rm -f "/usr/local/bin/socks5"
@@ -1343,6 +1487,13 @@ do_install() (
     read -rp "$(echo -e "${CYAN}[?]${NC} 密码 (回车随机): ")" S5_PASS
     S5_PASS="${S5_PASS:-$default_pass}"
 
+    # UDP 开关（保守默认关闭，TCP-only 是 SOCKS5 标准用例）
+    local udp_choice="" S5_UDP=0
+    read -rp "$(echo -e "${CYAN}[?]${NC} 启用 UDP 协议支持（SOCKS5 UDP 中继）？(y/N): ")" udp_choice
+    [[ "${udp_choice,,}" == "y" ]] && S5_UDP=1
+    feature_set UDP "$S5_UDP"
+    msg "UDP 协议支持: $( (( S5_UDP )) && echo '已启用' || echo '未启用' )"
+
     echo ""
     info "开始安装..."
 
@@ -1354,7 +1505,7 @@ do_install() (
     trap 'rm -rf -- "$work"' EXIT
     write_socks5_cmd "$work/socks5"
     printf '%s:%s\n' "$S5_USER" "$S5_PASS" > "$work/users"
-    bash "$work/socks5" _generate "$S5_PORT" "$work/users" > "$work/config"
+    bash "$work/socks5" _generate "$S5_PORT" "$work/users" "$S5_UDP" > "$work/config"
     bash "$work/socks5" _route_check "$ROUTED_BIN"
     write_service "$work/service"
 
@@ -1370,7 +1521,7 @@ do_install() (
     save_installer
 
     step 4 5 "配置防火墙"
-    configure_firewall "$S5_PORT"
+    configure_firewall "$S5_PORT" "$S5_UDP"
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
 
@@ -1391,9 +1542,10 @@ do_install() (
     echo -e "${BOLD}═══════════════════════════════════════════${NC}"
     echo ""
     echo -e "  服务器:  ${CYAN}${PUBLIC_IP}${NC}"
-    echo -e "  端口:    ${CYAN}${S5_PORT}${NC}"
+    echo -e "  端口:    ${CYAN}${S5_PORT}${NC}${udp:+ (TCP+UDP)}"
     echo -e "  用户名:  ${CYAN}${S5_USER}${NC}"
     echo -e "  密码:    ${CYAN}${S5_PASS}${NC}"
+    echo -e "  UDP:     $(( S5_UDP ))"
     echo ""
     echo -e "  ${BOLD}连接链接:${NC}"
     echo -e "  ${GREEN}${BOLD}socks5://${S5_USER}:${S5_PASS}@${PUBLIC_IP}:${S5_PORT}${NC}"
