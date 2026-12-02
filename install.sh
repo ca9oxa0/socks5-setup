@@ -77,9 +77,11 @@ feature_get() {
 }
 feature_set() {
     # $1: key  $2: value
-    local key="$1" val="$2" tmp
+    local key="$1" val="$2" tmp dir
     [[ "$val" =~ ^[01]$ ]] || return 1
-    tmp=$(mktemp "${FEATURES_FILE}.XXXXXX")
+    dir=$(dirname "$FEATURES_FILE")
+    mkdir -p -m 700 "$dir" || return 1
+    tmp=$(mktemp "${FEATURES_FILE}.XXXXXX") || return 1
     touch "$FEATURES_FILE"
     if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$FEATURES_FILE"; then
         sed -E "s|^([[:space:]]*${key}[[:space:]]*=).*|\1${val}|" "$FEATURES_FILE" > "$tmp"
