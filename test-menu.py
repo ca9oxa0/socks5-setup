@@ -475,6 +475,14 @@ fi''', self.bindir)
         self.assertIn("HTTP=0", features.read_text(encoding="utf-8"))
         self.assertNotIn("http-service", self.yaml.read_text(encoding="utf-8"))
 
+    def test_installer_defines_port_validator(self):
+        # 开局安装的 HTTP 端口校验直接调用 valid_port，它必须在安装脚本作用域内可用。
+        script = ('export PATH="$TEST_PATH"; . ./functions; '
+                  'valid_port 18443 && ! valid_port 0 && ! valid_port 65536 && '
+                  '! valid_port abc && ! valid_port ""')
+        result = self.run_bash(["-c", script])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_menu_uninstall_cancel_then_confirm(self):
         before = self.yaml.read_bytes()
         self.assert_menu_ok("15\n\n0\n")

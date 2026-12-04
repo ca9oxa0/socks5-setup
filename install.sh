@@ -241,6 +241,9 @@ rand_str() {
     head -c 256 /dev/urandom | tr -dc 'a-zA-Z0-9' | head -c "$len" || true
 }
 
+# 安装流程和管理命令都需要端口校验；管理命令模板内有同名定义。
+valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+
 # ============ 防火墙 ============
 configure_firewall() {
     local port="$1"
